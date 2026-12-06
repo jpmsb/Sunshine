@@ -1415,7 +1415,7 @@ namespace portal {
    *
    * Uses a lightweight memptr consumer only between clients. Display init stops this keepalive
    * immediately before ensure_stream (see on_before_ensure_stream) so the streaming consumer
-   * can negotiate DMA-BUF alone. Encode still gates VAAPI VRAM on `negotiated_dmabuf`.
+   * can negotiate DMA-BUF alone. The encoder path follows the negotiated buffer type.
    *
    * @param session Live screencast D-Bus session.
    * @param node PipeWire node id from ScreenCast Start.
