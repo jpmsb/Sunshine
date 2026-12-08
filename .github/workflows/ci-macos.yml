@@ -103,7 +103,6 @@ jobs:
             graphviz \
             node \
             pkgconf \
-            icu4c@78 \
             miniupnpc \
             openssl@4 \
             opus \
@@ -138,13 +137,12 @@ jobs:
         env:
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
-          icu4c_root="$(brew --prefix icu4c@78 2>/dev/null)"
           # Pin openssl@4 headers/libs so keg-only paths match the Homebrew default headers
           # that otherwise win via /opt/homebrew/include and break the OpenSSL 3.x link.
           openssl_root="$(brew --prefix openssl@4 2>/dev/null)"
-          export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${icu4c_root}/include -I${openssl_root}/include"
-          export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-L${icu4c_root}/lib -L${openssl_root}/lib"
-          export LIBRARY_PATH="${icu4c_root}/lib:${openssl_root}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+          export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${openssl_root}/include"
+          export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-L${openssl_root}/lib"
+          export LIBRARY_PATH="${openssl_root}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
 
           mkdir -p build
           cmake \
@@ -153,7 +151,6 @@ jobs:
             -DBUILD_DOCS="${{ matrix.build_docs }}" \
             -DBUILD_WERROR=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DICU_ROOT="${icu4c_root}" \
             -DOPENSSL_ROOT_DIR="${openssl_root}" \
             -DOPENSSL_INCLUDE_DIR="${openssl_root}/include" \
             -DOpus_ROOT_DIR="$(brew --prefix opus 2>/dev/null)" \
