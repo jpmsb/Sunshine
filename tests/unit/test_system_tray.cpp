@@ -272,6 +272,16 @@ namespace {
     sync_tray_updates();
     verify_state(0, PROJECT_NAME, "Application Stopped", "Application Moonlight successfully stopped", 0, false);
 
+    // A later stream names its own app.
+    system_tray::update_tray_playing("Steam");
+    verify_state(2, "Streaming started for Steam", "Stream Started", "Streaming started for Steam", 2, false);
+
+    system_tray::update_tray_pausing("Steam");
+    verify_state(3, "Streaming paused for Steam", "Stream Paused", "Streaming paused for Steam", 3, false);
+
+    system_tray::update_tray_stopped("Steam");
+    verify_state(0, PROJECT_NAME, "Application Stopped", "Application Steam successfully stopped", 0, false);
+
     system_tray::update_tray_require_pin();
     sync_tray_updates();
     verify_state(0, PROJECT_NAME, "Pairing Request", "Click here to enter the PIN.", 1, true);

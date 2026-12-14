@@ -187,6 +187,15 @@ function onPlaceholderColorPicker(event) {
               default="false"
     ></Checkbox>
 
+    <!-- KMS VBlank Capture -->
+    <Checkbox v-if="platform === 'linux'"
+              class="mb-3"
+              id="kms_vblank_capture"
+              locale-prefix="config"
+              v-model="config.kms_vblank_capture"
+              default="false"
+    ></Checkbox>
+
     <!-- Encoder -->
     <div class="mb-3">
       <label for="encoder" class="form-label">{{ $t('config.encoder') }}</label>

@@ -780,6 +780,7 @@ namespace config {
     "#000000",  // screencast_placeholder_color
     {},  // screencast_placeholder_text
     false,  // fp16_sdr_gamma_encoded
+    false,  // kms_vblank_capture
     {},  // encoder
     {},  // adapter_name
     {},  // output_name
@@ -1777,6 +1778,7 @@ namespace config {
     string_f(vars, "screencast_placeholder_color", video.screencast_placeholder_color);
     string_f(vars, "screencast_placeholder_text", video.screencast_placeholder_text);
     bool_f(vars, "fp16_sdr_gamma_encoded", video.fp16_sdr_gamma_encoded);
+    bool_f(vars, "kms_vblank_capture", video.kms_vblank_capture);
     string_f(vars, "encoder", video.encoder);
     string_f(vars, "adapter_name", video.adapter_name);
     string_f(vars, "output_name", video.output_name);
@@ -2074,7 +2076,7 @@ namespace config {
           return -1;
         }
       } else {
-        auto line_end = line + strlen(line);
+        auto line_end = line + strlen(line);  // NOSONAR(cpp:S5813): Every argv entry is a null-terminated string.
 
         auto pos = std::find(line, line_end, '=');
         if (pos == line_end) {

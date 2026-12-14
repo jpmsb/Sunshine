@@ -1879,7 +1879,7 @@ namespace portal {
      * @param cursor Cursor.
      * @return Capture status reported to the streaming pipeline.
      */
-    platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+    platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, const std::atomic<bool> *cursor) override {
       capture_started_ = true;
       return pipewire::pipewire_display_t::capture(push_captured_image_cb, pull_free_image_cb, cursor);
     }

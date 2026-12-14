@@ -111,6 +111,7 @@
       "screencast_placeholder_color": "#000000",
       "screencast_placeholder_text": "",
       "fp16_sdr_gamma_encoded": "disabled",
+      "kms_vblank_capture": "disabled",
       "encoder": ""
     }
   },

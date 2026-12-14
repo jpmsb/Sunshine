@@ -8,12 +8,14 @@
   #include "../../../tests_common.h"
 
   // standard includes
+  #include <atomic>
   #include <chrono>
   #include <deque>
   #include <memory>
+  #include <thread>
   #include <vector>
 
-  // platform includes
+  // lib includes
   #import <CoreMedia/CoreMedia.h>
   #import <CoreVideo/CoreVideo.h>
   #import <Foundation/Foundation.h>
@@ -21,6 +23,37 @@
   // local includes
   #import <src/platform/macos/sc_capture.h>
   #include <src/platform/macos/sc_capture_loop.h>
+  #include <src/utility.h>
+
+/**
+ * @brief Stream double that completes configuration updates on demand.
+ */
+@interface CursorTestStream: NSObject
+@property (nonatomic, copy) void (^updateCompletion)(NSError *);
+@property (nonatomic, assign) int updateCount;
+@end
+
+@implementation CursorTestStream
+
+- (void)updateConfiguration:(SCStreamConfiguration *)configuration completionHandler:(void (^)(NSError *))completion {
+  ++self.updateCount;
+  self.updateCompletion = completion;
+}
+
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))completion {
+  completion(nil);
+}
+
+- (void)completeUpdateWithError:(NSError *)error {
+  void (^completion)(NSError *) = [self.updateCompletion copy];
+  self.updateCompletion = nil;
+  if (completion) {
+    completion(error);
+    [completion release];
+  }
+}
+
+@end
 
 namespace {
   using namespace std::chrono_literals;
@@ -69,14 +102,27 @@ namespace {
     };
 
     bool start_result = true;  ///< Result returned by start().
+    bool hdr_failed = false;  ///< Whether a failed start() came from HDR setup.
     std::deque<event_e> events;  ///< Events replayed in order.
     int start_calls = 0;  ///< Number of start() calls.
     int stop_calls = 0;  ///< Number of stop() calls.
     int waits = 0;  ///< Number of wait_frame() calls.
 
-    bool start() override {
+    bool initial_cursor = true;  ///< Cursor visibility passed to start().
+    std::vector<bool> cursor_updates;  ///< Cursor visibility sampled on each poll.
+
+    bool start(bool cursor_visible) override {
+      initial_cursor = cursor_visible;
       ++start_calls;
       return start_result;
+    }
+
+    [[nodiscard]] bool hdr_start_failed() const override {
+      return hdr_failed;
+    }
+
+    void update_cursor_visibility(bool cursor_visible) override {
+      cursor_updates.push_back(cursor_visible);
     }
 
     void wait_frame(std::chrono::nanoseconds) override {
@@ -105,6 +151,8 @@ namespace {
    * @brief Fake pipeline recording what the loop pushes and controlling when it interrupts.
    */
   struct fake_pipeline_t {
+    std::atomic<bool> cursor {true};  ///< Cursor visibility shared with the loop.
+    bool toggle_cursor_on_push = false;  ///< Whether each push simulates a shortcut press.
     bool pull_ok = true;  ///< Whether pull_free_image_cb hands out an image.
     bool process_ok = true;  ///< Whether process_frame accepts the sample buffer.
     int push_limit = 1000;  ///< push_captured_image_cb interrupts once this many pushes happened.
@@ -124,6 +172,9 @@ namespace {
         policy,
         [this](std::shared_ptr<platf::img_t> &&, bool frame_captured) {
           pushed.push_back(frame_captured);
+          if (toggle_cursor_on_push) {
+            cursor = !cursor;
+          }
           return static_cast<int>(pushed.size()) < push_limit;
         },
         [this](std::shared_ptr<platf::img_t> &img_out) {
@@ -134,7 +185,8 @@ namespace {
           ++processed;
           return process_ok;
         },
-        1ms
+        1ms,
+        cursor
       );
     }
   };
@@ -328,7 +380,7 @@ static int test_capture_deallocs = 0;
 }
 
 /**
- * @brief Run a delayed block that captureVideo scheduled.
+ * @brief Run a delayed block that captureVideoWithCursor: scheduled.
  *
  * @param index Position of the block in scheduling order.
  */
@@ -464,6 +516,23 @@ TEST(SCCaptureLoop, PollTimeoutReportsRepeatFrame) {
   EXPECT_EQ(source.stop_calls, 1);
 }
 
+TEST(SCCaptureLoop, SamplesCursorAtStartupAndOnPollsWithoutFrames) {
+  using event_e = fake_frame_source_t::event_e;
+  fake_frame_source_t source;
+  source.events = {event_e::frame, event_e::timeout, event_e::frame};
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+  pipeline.cursor = false;
+  pipeline.toggle_cursor_on_push = true;
+  pipeline.push_limit = 3;
+
+  EXPECT_EQ(pipeline.run(source, policy), platf::capture_e::ok);
+  EXPECT_FALSE(source.initial_cursor);
+  EXPECT_EQ(source.cursor_updates, (std::vector<bool> {false, true, false}));
+  EXPECT_EQ(source.start_calls, 1);
+  EXPECT_EQ(source.stop_calls, 1);
+}
+
 TEST(SCCaptureLoop, PipelineInterruptOnPullReturnsOk) {
   using event_e = fake_frame_source_t::event_e;
   fake_frame_source_t source;
@@ -539,6 +608,118 @@ TEST(SCCaptureLoop, StreamStartFailureFallsBackForOneRebuildThenRetriesSckit) {
   EXPECT_FALSE(policy.stream_start_failed());
 }
 
+TEST(SCCaptureLoop, HdrStartFailureReturnsReinitWithoutDowngradingToAvFoundation) {
+  fake_frame_source_t source;
+  source.start_result = false;
+  source.hdr_failed = true;
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+
+  EXPECT_EQ(pipeline.run(source, policy), platf::capture_e::reinit);
+  EXPECT_TRUE(policy.hdr_capture_failed());
+  EXPECT_FALSE(policy.stream_start_failed());
+  EXPECT_EQ(source.start_calls, 1);
+  EXPECT_EQ(source.stop_calls, 0);
+  EXPECT_TRUE(pipeline.pushed.empty());
+}
+
+TEST(SCCaptureLoop, BackendPolicyHdrCaptureFailureIsTakenOnce) {
+  platf::sckit::backend_policy_t policy;
+
+  EXPECT_FALSE(policy.hdr_capture_failed());
+  EXPECT_FALSE(policy.take_hdr_capture_failure());
+
+  policy.note_hdr_capture_failure();
+
+  EXPECT_TRUE(policy.hdr_capture_failed());
+  EXPECT_TRUE(policy.hdr_capture_failed());
+  EXPECT_TRUE(policy.take_hdr_capture_failure());
+
+  EXPECT_FALSE(policy.hdr_capture_failed());
+  EXPECT_FALSE(policy.take_hdr_capture_failure());
+}
+
+TEST(SCCaptureLoop, HdrFailureThenSdrFailureEscalatesToAvFoundation) {
+  using event_e = fake_frame_source_t::event_e;
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+  pipeline.push_limit = 1;
+
+  // First attempt fails specifically due to HDR configuration: keep ScreenCaptureKit for SDR retry.
+  fake_frame_source_t hdr_failing;
+  hdr_failing.start_result = false;
+  hdr_failing.hdr_failed = true;
+  EXPECT_EQ(pipeline.run(hdr_failing, policy), platf::capture_e::reinit);
+  EXPECT_TRUE(policy.take_hdr_capture_failure());
+  EXPECT_FALSE(policy.stream_start_failed());
+
+  // Second attempt fails in SDR on ScreenCaptureKit: escalate to AVFoundation fallback.
+  fake_frame_source_t sdr_failing;
+  sdr_failing.start_result = false;
+  EXPECT_EQ(pipeline.run(sdr_failing, policy), platf::capture_e::reinit);
+  EXPECT_TRUE(policy.take_stream_start_failure());
+  EXPECT_FALSE(policy.hdr_capture_failed());
+
+  // Subsequent rebuild tries ScreenCaptureKit again and succeeds.
+  fake_frame_source_t recovered;
+  recovered.events = {event_e::frame};
+  EXPECT_EQ(pipeline.run(recovered, policy), platf::capture_e::ok);
+  EXPECT_EQ(pipeline.pushed, (std::vector<bool> {true}));
+}
+
+TEST(SCCaptureLoop, HdrFailureSurvivesInterleavedSdrAndSoftwareRequests) {
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+
+  fake_frame_source_t hdr_failing;
+  hdr_failing.start_result = false;
+  hdr_failing.hdr_failed = true;
+  EXPECT_EQ(pipeline.run(hdr_failing, policy), platf::capture_e::reinit);
+  ASSERT_TRUE(policy.hdr_capture_failed());
+
+  // Unrelated SDR or software display creation must leave the pending HDR retry intact.
+  EXPECT_FALSE(policy.take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 0));
+  EXPECT_TRUE(policy.hdr_capture_failed());
+
+  EXPECT_FALSE(policy.take_hdr_capture_failure_for(platf::mem_type_e::system, 1));
+  EXPECT_TRUE(policy.hdr_capture_failed());
+
+  // Only the matching HDR VideoToolbox rebuild consumes the pending retry once.
+  EXPECT_TRUE(policy.take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 1));
+  EXPECT_FALSE(policy.hdr_capture_failed());
+  EXPECT_FALSE(policy.take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 1));
+}
+
+TEST(SCCaptureLoop, BackendPolicyIsScopedPerCaptureThread) {
+  auto clear_thread_policy = util::fail_guard([]() {
+    (void) platf::sckit::backend_policy().take_hdr_capture_failure();
+    (void) platf::sckit::backend_policy().take_stream_start_failure();
+  });
+  (void) platf::sckit::backend_policy().take_hdr_capture_failure();
+  (void) platf::sckit::backend_policy().take_stream_start_failure();
+
+  fake_pipeline_t pipeline;
+  fake_frame_source_t hdr_failing;
+  hdr_failing.start_result = false;
+  hdr_failing.hdr_failed = true;
+  EXPECT_EQ(pipeline.run(hdr_failing, platf::sckit::backend_policy()), platf::capture_e::reinit);
+  ASSERT_TRUE(platf::sckit::backend_policy().hdr_capture_failed());
+
+  // Another capture group / encoder probe thread neither sees nor clears this thread's retry state.
+  std::thread other_group([]() {
+    EXPECT_FALSE(platf::sckit::backend_policy().hdr_capture_failed());
+    EXPECT_FALSE(platf::sckit::backend_policy().take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 1));
+    EXPECT_FALSE(platf::sckit::backend_policy().take_stream_start_failure());
+    platf::sckit::backend_policy().note_stream_start_failure();
+  });
+  other_group.join();
+
+  EXPECT_TRUE(platf::sckit::backend_policy().hdr_capture_failed());
+  EXPECT_FALSE(platf::sckit::backend_policy().stream_start_failed());
+  EXPECT_TRUE(platf::sckit::backend_policy().take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 1));
+  EXPECT_FALSE(platf::sckit::backend_policy().take_hdr_capture_failure_for(platf::mem_type_e::videotoolbox, 1));
+}
+
 TEST(SCCaptureLoop, StopDelegateMarksStreamFailedUnlessStopping) {
   if (@available(macOS 14.0, *)) {
     SCCapture *capture = [[SCCapture alloc] init];
@@ -576,7 +757,8 @@ TEST(SCCaptureLoop, InitialFilterExcludesOnlyTheSystemPrivacyIndicator) {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, windows));
       TestSCCapture *capture = capture_owner.get();
 
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:NO], nullptr);
+      EXPECT_FALSE(capture.streamConfiguration.showsCursor);
       ASSERT_EQ(capture.filters.count, 1U);
       FakeContentFilter *filter = capture.filters[0];
       EXPECT_EQ([filter.display displayID], test_display_id);
@@ -592,7 +774,7 @@ TEST(SCCaptureLoop, DelayedCheckExcludesPrivacyIndicatorThatAppearsAfterStart) {
     @autoreleasepool {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, @[make_window(@"Menubar", nil)]));
       TestSCCapture *capture = capture_owner.get();
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:YES], nullptr);
       EXPECT_EQ([capture.filters[0] excludedWindows].count, 0U);
       ASSERT_EQ(capture.scheduled.count, 1U);
 
@@ -618,7 +800,7 @@ TEST(SCCaptureLoop, DelayedCheckSkipsStoppedOrReplacedStream) {
       // Stopped before the check runs
       capture_owner_t stopped_owner = make_capture(with_indicator);
       TestSCCapture *stopped = stopped_owner.get();
-      ASSERT_NE([stopped captureVideo], nullptr);
+      ASSERT_NE([stopped captureVideoWithCursor:YES], nullptr);
       [stopped stopCapture];
       [stopped runScheduled:0];
       EXPECT_EQ([stopped.startedStreams[0] updates].count, 0U);
@@ -626,8 +808,8 @@ TEST(SCCaptureLoop, DelayedCheckSkipsStoppedOrReplacedStream) {
       // Replaced by a newer stream before the check runs: only the newer stream's check applies
       capture_owner_t replaced_owner = make_capture(with_indicator);
       TestSCCapture *replaced = replaced_owner.get();
-      ASSERT_NE([replaced captureVideo], nullptr);
-      ASSERT_NE([replaced captureVideo], nullptr);
+      ASSERT_NE([replaced captureVideoWithCursor:YES], nullptr);
+      ASSERT_NE([replaced captureVideoWithCursor:YES], nullptr);
       ASSERT_EQ(replaced.scheduled.count, 2U);
       [replaced runScheduled:0];
       EXPECT_EQ([replaced.startedStreams[0] updates].count, 0U);
@@ -643,7 +825,7 @@ TEST(SCCaptureLoop, DelayedCheckSkipsUpdateWhenStoppedDuringLookup) {
     @autoreleasepool {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, @[make_window(@"StatusIndicator", nil)]));
       TestSCCapture *capture = capture_owner.get();
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:YES], nullptr);
       FakeStream *stream = capture.startedStreams[0];
 
       // The session ends while the content lookup is still pending
@@ -660,7 +842,7 @@ TEST(SCCaptureLoop, CaptureOwnerReleasesCaptureWithScheduledBlocks) {
     @autoreleasepool {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, @[make_window(@"StatusIndicator", nil)]));
       TestSCCapture *capture = capture_owner.get();
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:YES], nullptr);
       ASSERT_EQ(capture.scheduled.count, 1U);
       [capture runScheduled:0];
     }
@@ -673,7 +855,7 @@ TEST(SCCaptureLoop, DelayedCheckSkipsUpdateWithoutDisplayOrIndicator) {
     @autoreleasepool {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, @[]));
       TestSCCapture *capture = capture_owner.get();
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:YES], nullptr);
       FakeStream *stream = capture.startedStreams[0];
 
       // Content lookup failed
@@ -699,7 +881,7 @@ TEST(SCCaptureLoop, DelayedCheckHandlesFilterUpdateError) {
     @autoreleasepool {
       capture_owner_t capture_owner = make_capture(make_content({test_display_id}, @[make_window(@"StatusIndicator", nil)]));
       TestSCCapture *capture = capture_owner.get();
-      ASSERT_NE([capture captureVideo], nullptr);
+      ASSERT_NE([capture captureVideoWithCursor:YES], nullptr);
       FakeStream *stream = capture.startedStreams[0];
       stream.updateError = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
 
@@ -707,6 +889,56 @@ TEST(SCCaptureLoop, DelayedCheckHandlesFilterUpdateError) {
       EXPECT_EQ(stream.updates.count, 1U);
       EXPECT_EQ(stream.completions, 1);
     }
+  }
+}
+
+TEST(SCCaptureLoop, SerializesCursorUpdatesAndPreservesStreamConfiguration) {
+  if (@available(macOS 14.0, *)) {
+    SCCapture *capture = [[[SCCapture alloc] init] autorelease];
+    CursorTestStream *stream = [[[CursorTestStream alloc] init] autorelease];
+    capture.stream = (SCStream *) stream;
+    capture.streamConfiguration = [[[SCStreamConfiguration alloc] init] autorelease];
+    capture.streamConfiguration.showsCursor = YES;
+    capture.streamConfiguration.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+
+    [capture updateCursorVisibility:YES];
+    EXPECT_EQ(stream.updateCount, 0);
+    [capture updateCursorVisibility:NO];
+    EXPECT_EQ(stream.updateCount, 1);
+    EXPECT_FALSE(capture.streamConfiguration.showsCursor);
+
+    [capture updateCursorVisibility:YES];
+    EXPECT_EQ(stream.updateCount, 1);
+    [stream completeUpdateWithError:nil];
+    [capture updateCursorVisibility:YES];
+    EXPECT_EQ(stream.updateCount, 2);
+    EXPECT_TRUE(capture.streamConfiguration.showsCursor);
+    EXPECT_EQ(capture.streamConfiguration.pixelFormat, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+
+    [capture stopCapture];
+    [stream completeUpdateWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+    EXPECT_FALSE(capture.streamFailed);
+    [capture updateCursorVisibility:NO];
+    EXPECT_EQ(stream.updateCount, 2);
+  }
+}
+
+TEST(SCCaptureLoop, FailedCursorUpdateWakesCaptureForReinitialization) {
+  if (@available(macOS 14.0, *)) {
+    SCCapture *capture = [[[SCCapture alloc] init] autorelease];
+    CursorTestStream *stream = [[[CursorTestStream alloc] init] autorelease];
+    capture.stream = (SCStream *) stream;
+    capture.streamConfiguration = [[[SCStreamConfiguration alloc] init] autorelease];
+    capture.streamConfiguration.showsCursor = YES;
+    capture.frameSignal = dispatch_semaphore_create(0);
+
+    [capture updateCursorVisibility:NO];
+    [stream completeUpdateWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+    EXPECT_TRUE(capture.streamFailed);
+    EXPECT_EQ(dispatch_semaphore_wait(capture.frameSignal, DISPATCH_TIME_NOW), 0);
+    [capture updateCursorVisibility:YES];
+    EXPECT_EQ(stream.updateCount, 1);
+    [capture stopCapture];
   }
 }
 #endif
